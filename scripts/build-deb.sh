@@ -8,6 +8,8 @@ PKG_VERSION="${3:-2.1.0}"
 OUT_DIR="${4:-/work/dist}"
 
 export DEBIAN_FRONTEND=noninteractive
+export QT_SELECT=qt5
+export PATH="/usr/lib/qt5/bin:/usr/lib/x86_64-linux-gnu/qt5/bin:$PATH"
 
 echo "=== Подготовка окружения для $TARGET (Kumir2 ref: $KUMIR_REF, version: $PKG_VERSION) ==="
 

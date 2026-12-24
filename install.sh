@@ -130,6 +130,7 @@ build_from_source() {
   git clone --depth 1 "$UPSTREAM_REPO" "$tmp_dir/kumir2"
   rm -rf "$tmp_dir/kumir2/src/3rdparty/boost-1.54.0"
 
+  export QT_SELECT=qt5
   mkdir -p "$tmp_dir/build"
   cd "$tmp_dir/build"
   cmake "$tmp_dir/kumir2" \
