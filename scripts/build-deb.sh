@@ -63,6 +63,43 @@ if [ -d "$SRC_DIR/src/3rdparty/boost-1.54.0" ]; then
   rm -rf "$SRC_DIR/src/3rdparty/boost-1.54.0"
 fi
 
+echo "=== Применение патча совместимости с Wayland ==="
+python3 - <<'PYEOF'
+import pathlib, re
+
+src_root = pathlib.Path("/tmp/kumir2-build/src")
+
+# 1. Защита Editor::Utils::isCapsLock() от NULL Display на Wayland
+for cpp in src_root.rglob("*.cpp"):
+    text = cpp.read_text(encoding="utf-8", errors="ignore")
+    if "isCapsLock" in text and "QX11Info" in text:
+        new_text = re.sub(
+            r'(bool\s+(?:Utils::)?isCapsLock\s*\(\s*\)\s*\{)',
+            r'\1\n    if (!QX11Info::display()) return false;',
+            text,
+            count=1
+        )
+        if new_text != text:
+            cpp.write_text(new_text, encoding="utf-8")
+            print("Patched isCapsLock in", cpp)
+
+# 2. Автовыбор xcb (XWayland) на Wayland, если QT_QPA_PLATFORM не задан явно
+for cpp in src_root.rglob("*.cpp"):
+    text = cpp.read_text(encoding="utf-8", errors="ignore")
+    if "int main(" in text and ("QApplication" in text or "Application " in text):
+        if "QT_QPA_PLATFORM" not in text:
+            new_text = re.sub(
+                r'(int\s+main\s*\([^)]*\)\s*\{)',
+                r'\1\n    if (!getenv("QT_QPA_PLATFORM") && getenv("DISPLAY")) { setenv("QT_QPA_PLATFORM", "xcb", 0); }',
+                text,
+                count=1
+            )
+            if new_text != text:
+                new_text = "#include <stdlib.h>\n" + new_text
+                cpp.write_text(new_text, encoding="utf-8")
+                print("Patched Wayland->xcb fallback in", cpp)
+PYEOF
+
 echo "=== Конфигурация CMake (Qt5) ==="
 cd "$BUILD_DIR"
 # CMAKE_POLICY_VERSION_MINIMUM=3.5 необходим для CMake 4.x (Ubuntu 26.04)
