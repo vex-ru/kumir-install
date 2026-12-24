@@ -1,140 +1,251 @@
-#!/bin/bash
+#!/usr/bin/env bash
+set -euo pipefail
 
-set -e
+REPO_SLUG="vex-ru/kumir-install"
+UPSTREAM_REPO="https://github.com/a-a-maly/kumir2.git"
 
-# Конфигурация
-DOWNLOAD_URL="https://www.niisi.ru/kumir/Kumir2X-1462.tar.gz"
-FILENAME="kumir.tar.gz"
-DIR_NAME="Kumir2X-1462"
-INSTALL_PATH="/opt/$DIR_NAME"
-EXEC_FILE="bin/kumir2-classic"
-
-GREEN='\033[1;32m'
+# Цвета вывода
+RED='\033[0;31m'
+GREEN='\033[0;32m'
 YELLOW='\033[1;33m'
-RED='\033[1;31m'
+BLUE='\033[0;34m'
 NC='\033[0m'
 
-echo -e "${GREEN}Установка среды программирования Кумир${NC}"
-echo "=========================================="
+info()  { echo -e "${BLUE}[INFO]${NC} $*"; }
+ok()    { echo -e "${GREEN}[OK]${NC} $*"; }
+warn()  { echo -e "${YELLOW}[WARN]${NC} $*"; }
+err()   { echo -e "${RED}[ERR]${NC} $*" >&2; }
 
-# Проверка архитектуры (только amd64/x86_64 поддерживается)
-if [ "$(uname -m)" != "x86_64" ]; then
-    echo -e "${RED}Ошибка: Поддерживается только архитектура x86_64 (64-bit)${NC}"
+run_root() {
+  if [ "${EUID:-$(id -u)}" -eq 0 ]; then
+    "$@"
+  elif command -v sudo >/dev/null 2>&1; then
+    sudo "$@"
+  else
+    err "Требуются права суперпользователя (root / sudo)."
     exit 1
-fi
+  fi
+}
 
-# === УСТАНОВКА ЗАВИСИМОСТЕЙ QT4 ЧЕРЕЗ .DEB ПАКЕТЫ ===
-echo -e "${YELLOW}Установка библиотек Qt4 из пакетов Ubuntu Focal...${NC}"
+usage() {
+  cat <<EOF
+Установщик Кумир 2 (Qt5) из репозитория https://github.com/${REPO_SLUG}
 
-QT4_DEBS=(
-    "http://archive.ubuntu.com/ubuntu/pool/main/q/qt4-x11/libqtcore4_4.8.7+dfsg-18ubuntu2_amd64.deb"
-    "http://archive.ubuntu.com/ubuntu/pool/main/q/qt4-x11/libqtgui4_4.8.7+dfsg-18ubuntu2_amd64.deb"
-    "http://archive.ubuntu.com/ubuntu/pool/main/q/qt4-x11/libqt4-svg_4.8.7+dfsg-18ubuntu2_amd64.deb"
-    "http://archive.ubuntu.com/ubuntu/pool/main/q/qt4-x11/libqt4-xml_4.8.7+dfsg-18ubuntu2_amd64.deb"
-    "http://archive.ubuntu.com/ubuntu/pool/main/q/qt4-x11/libqt4-script_4.8.7+dfsg-18ubuntu2_amd64.deb"
-    "http://archive.ubuntu.com/ubuntu/pool/main/q/qt4-x11/libqt4-network_4.8.7+dfsg-18ubuntu2_amd64.deb"
-    "http://archive.ubuntu.com/ubuntu/pool/main/q/qt4-x11/libqt4-dbus_4.8.7+dfsg-18ubuntu2_amd64.deb"
-    "http://archive.ubuntu.com/ubuntu/pool/main/libx/libxss/libxss1_1.2.3-1_amd64.deb"
-    "http://archive.ubuntu.com/ubuntu/pool/main/libp/libpng/libpng16-16_1.6.37-3build1_amd64.deb"
-    "http://archive.ubuntu.com/ubuntu/pool/main/libj/libjpeg-turbo/libjpeg-turbo8_2.1.1-0ubuntu2_amd64.deb"
-)
+Использование:
+  bash install.sh [опции]
 
-TEMP_DEB_DIR=$(mktemp -d)
-cd "$TEMP_DEB_DIR"
-
-echo "Скачивание пакетов..."
-for url in "${QT4_DEBS[@]}"; do
-    curl -sLO "$url" || { echo "Не удалось скачать $url"; exit 1; }
-done
-
-echo "Установка пакетов..."
-sudo dpkg -i *.deb 2>&1 | grep -v "warning: symbol" || true
-sudo apt-get install -f -y 2>&1 | grep -v "warning" || true
-
-cd - > /dev/null
-rm -rf "$TEMP_DEB_DIR"
-sudo ldconfig
-
-echo -e "${GREEN}✓ Библиотеки Qt4 установлены${NC}"
-
-# === СКАЧИВАНИЕ И УСТАНОВКА КУМИР ===
-echo -e "${YELLOW}Скачивание Кумир...${NC}"
-rm -f "$FILENAME"
-curl -L -# -o "$FILENAME" "$DOWNLOAD_URL"
-
-echo -e "${YELLOW}Распаковка архива...${NC}"
-TEMP_DIR=$(mktemp -d)
-tar -xzf "$FILENAME" -C "$TEMP_DIR"
-
-# Определяем структуру распаковки
-if [ -d "$TEMP_DIR/$DIR_NAME" ]; then
-    EXTRACTED_DIR="$TEMP_DIR/$DIR_NAME"
-else
-    EXTRACTED_DIR="$TEMP_DIR"
-fi
-
-echo "Структура: $(basename "$EXTRACTED_DIR")"
-
-sudo rm -rf "$INSTALL_PATH"
-sudo mkdir -p "$INSTALL_PATH"
-sudo cp -r "$EXTRACTED_DIR"/* "$INSTALL_PATH"/
-
-rm -f "$FILENAME"
-rm -rf "$TEMP_DIR"
-
-# Проверка исполняемого файла
-if [ ! -f "$INSTALL_PATH/$EXEC_FILE" ]; then
-    echo -e "${RED}Ошибка: исполняемый файл не найден по пути $INSTALL_PATH/$EXEC_FILE${NC}"
-    ls -la "$INSTALL_PATH/bin/" 2>/dev/null || echo "Папка bin не найдена"
-    exit 1
-fi
-
-# === СОЗДАНИЕ ЯРЛЫКА ===
-DESKTOP_FILE="$HOME/.local/share/applications/kumir.desktop"
-
-ICON_CANDIDATES=(
-    "$INSTALL_PATH/share/icons/hicolor/256x256/apps/kumir2.png"
-    "$INSTALL_PATH/share/pixmaps/kumir2.png"
-    "$INSTALL_PATH/kumir2.png"
-)
-ACTUAL_ICON="kumir2"
-for icon in "${ICON_CANDIDATES[@]}"; do
-    [ -f "$icon" ] && ACTUAL_ICON="$icon" && break
-done
-
-cat > "$DESKTOP_FILE" << EOF
-[Desktop Entry]
-Version=1.0
-Type=Application
-Name=Кумир
-Name[ru]=Кумир
-Comment=Среда программирования алгоритмического языка
-Exec=$INSTALL_PATH/$EXEC_FILE %f
-Icon=$ACTUAL_ICON
-Categories=Development;Education;Science;
-Keywords=алгоритмы;робот;исполнитель;школьный;Кумир;
-Terminal=false
-StartupNotify=true
+Опции:
+  --build-from-source   Собрать и установить Кумир 2 локально из исходников a-a-maly/kumir2
+  --uninstall           Удалить установленный пакет kumir2 (и старую версию из /opt)
+  -h, --help            Показать эту справку
 EOF
+}
 
-chmod +x "$DESKTOP_FILE"
-update-desktop-database "$HOME/.local/share/applications" &>/dev/null || true
+uninstall_kumir() {
+  info "Удаление Кумир 2..."
+  if dpkg -s kumir2 >/dev/null 2>&1; then
+    run_root apt-get remove -y kumir2
+  fi
+  if [ -d /opt/Kumir2X-1462 ]; then
+    warn "Удаление устаревшей версии /opt/Kumir2X-1462..."
+    run_root rm -rf /opt/Kumir2X-1462
+  fi
+  if [ -f "$HOME/.local/share/applications/kumir.desktop" ]; then
+    rm -f "$HOME/.local/share/applications/kumir.desktop"
+  fi
+  ok "Кумир удалён."
+}
 
-echo -e "\n${GREEN}✅ Кумир успешно установлен!${NC}"
-echo ""
-echo "💡 Запуск:"
-echo "   • Меню приложений → Разработка → Кумир"
-echo "   • Или в терминале: ${GREEN}$INSTALL_PATH/$EXEC_FILE${NC}"
-echo ""
-echo -e "${YELLOW}ℹ️  Совет:${NC} Для работы с Роботом:"
-echo "   Меню «Инструменты» → «Поле Робота»"
+detect_target() {
+  if [ ! -f /etc/os-release ]; then
+    echo "unknown"
+    return
+  fi
 
-# Предложение запуска
-read -p "Запустить Кумир сейчас? [Y/n] " -n 1 -r
-echo
-if [[ $REPLY =~ ^[Yy]$ || -z $REPLY ]]; then
-    echo "Запуск Кумир..."
-    nohup "$INSTALL_PATH/$EXEC_FILE" >/dev/null 2>&1 &
-    sleep 2
-    echo "Готово! Если окно не появилось, запустите вручную: $INSTALL_PATH/$EXEC_FILE"
-fi
+  # shellcheck disable=SC1091
+  . /etc/os-release
+
+  local id="${ID:-}"
+  local ver="${VERSION_ID:-}"
+  local codename="${VERSION_CODENAME:-}"
+  local u_codename="${UBUNTU_CODENAME:-}"
+
+  id="${id,,}"
+  codename="${codename,,}"
+  u_codename="${u_codename,,}"
+
+  case "$id" in
+    ubuntu)
+      case "$ver" in
+        22.04*) echo "ubuntu-22.04"; return ;;
+        24.04*) echo "ubuntu-24.04"; return ;;
+        26.04*) echo "ubuntu-26.04"; return ;;
+      esac
+      ;;
+    zorin)
+      case "$ver" in
+        17*) echo "ubuntu-22.04"; return ;;
+        18*) echo "ubuntu-24.04"; return ;;
+      esac
+      ;;
+    astra|astralinux|astralinuxse)
+      case "$ver" in
+        1.7*|2.12*) echo "astra-1.7"; return ;;
+        1.8*)       echo "astra-1.8"; return ;;
+      esac
+      ;;
+    debian)
+      case "$ver" in
+        10*) echo "astra-1.7"; return ;;
+        11*|12*) echo "astra-1.8"; return ;;
+      esac
+      ;;
+  esac
+
+  # Фоллбэк по кодовому имени Ubuntu (Linux Mint, Pop!_OS, elementary OS, Zorin и т.д.)
+  case "${u_codename:-$codename}" in
+    jammy)    echo "ubuntu-22.04" ;;
+    noble)    echo "ubuntu-24.04" ;;
+    resolute) echo "ubuntu-26.04" ;;
+    bookworm) echo "astra-1.8" ;;
+    buster)   echo "astra-1.7" ;;
+    *)        echo "unknown" ;;
+  esac
+}
+
+build_from_source() {
+  info "Запуск локальной сборки Кумир 2 из исходников ($UPSTREAM_REPO)..."
+  run_root apt-get update
+  run_root env DEBIAN_FRONTEND=noninteractive apt-get install -y \
+    git build-essential cmake python3 pkg-config \
+    zlib1g-dev libbz2-dev libboost-dev \
+    qtbase5-dev qtdeclarative5-dev qttools5-dev qttools5-dev-tools \
+    libqt5x11extras5-dev qtscript5-dev qtmultimedia5-dev \
+    libqt5webkit5-dev libqt5svg5-dev libqt5xmlpatterns5-dev
+
+  local tmp_dir
+  tmp_dir=$(mktemp -d /tmp/kumir2-src.XXXXXX)
+  trap 'rm -rf "$tmp_dir"' EXIT
+
+  git clone --depth 1 "$UPSTREAM_REPO" "$tmp_dir/kumir2"
+  rm -rf "$tmp_dir/kumir2/src/3rdparty/boost-1.54.0"
+
+  mkdir -p "$tmp_dir/build"
+  cd "$tmp_dir/build"
+  cmake "$tmp_dir/kumir2" \
+    -DCMAKE_BUILD_TYPE=Release \
+    -DCMAKE_INSTALL_PREFIX=/usr \
+    -DUSE_QT=5 \
+    -DCMAKE_POLICY_VERSION_MINIMUM=3.5
+
+  make -j"$(nproc)"
+  run_root make install
+  run_root ldconfig || true
+  if command -v update-desktop-database >/dev/null 2>&1; then
+    run_root update-desktop-database -q /usr/share/applications || true
+  fi
+  ok "Кумир 2 успешно собран из исходников и установлен в /usr!"
+}
+
+install_from_release() {
+  local arch target
+  arch=$(dpkg --print-architecture 2>/dev/null || uname -m)
+  target=$(detect_target)
+
+  if [ "$arch" != "amd64" ] || [ "$target" = "unknown" ]; then
+    warn "Готовый бинарный пакет для (${arch}, ${target}) не найден."
+    warn "Переключаемся на сборку из исходного кода..."
+    build_from_source
+    return
+  fi
+
+  info "Обнаружена совместимая платформа: ${target} (${arch})"
+
+  if ! command -v curl >/dev/null 2>&1; then
+    info "Установка curl..."
+    run_root apt-get update
+    run_root env DEBIAN_FRONTEND=noninteractive apt-get install -y curl ca-certificates
+  fi
+
+  local api_url="https://api.github.com/repos/${REPO_SLUG}/releases/latest"
+  info "Поиск последнего релиза в ${REPO_SLUG}..."
+
+  local release_json deb_url sums_url
+  release_json=$(curl -fsSL "$api_url" || true)
+
+  if [ -z "$release_json" ]; then
+    warn "Не удалось получить список релизов с GitHub API. Переход к сборке из исходников..."
+    build_from_source
+    return
+  fi
+
+  deb_url=$(printf '%s\n' "$release_json" \
+    | grep -oE '"browser_download_url": *"[^"]+"' \
+    | cut -d'"' -f4 \
+    | grep -E "_${target}_${arch}\.deb$" \
+    | head -n1 || true)
+
+  sums_url=$(printf '%s\n' "$release_json" \
+    | grep -oE '"browser_download_url": *"[^"]+"' \
+    | cut -d'"' -f4 \
+    | grep -E "SHA256SUMS\.txt$" \
+    | head -n1 || true)
+
+  if [ -z "$deb_url" ]; then
+    warn "В последнем релизе нет .deb для ${target}_${arch}. Переход к сборке из исходников..."
+    build_from_source
+    return
+  fi
+
+  local tmp_dir deb_file
+  tmp_dir=$(mktemp -d /tmp/kumir2-install.XXXXXX)
+  trap 'rm -rf "$tmp_dir"' EXIT
+  deb_file="$tmp_dir/$(basename "$deb_url")"
+
+  info "Скачивание $(basename "$deb_url")..."
+  curl -fL --progress-bar "$deb_url" -o "$deb_file"
+
+  if [ -n "$sums_url" ] && command -v sha256sum >/dev/null 2>&1; then
+    info "Проверка контрольной суммы SHA256..."
+    curl -fsSL "$sums_url" -o "$tmp_dir/SHA256SUMS.txt"
+    (
+      cd "$tmp_dir"
+      grep "$(basename "$deb_file")" SHA256SUMS.txt | sha256sum -c -
+    )
+  fi
+
+  # Миграция со старой Qt4-установки, если она присутствовала
+  if [ -d /opt/Kumir2X-1462 ]; then
+    warn "Обнаружена старая установка /opt/Kumir2X-1462 (Qt4). Очистка..."
+    run_root rm -rf /opt/Kumir2X-1462
+    rm -f "$HOME/.local/share/applications/kumir.desktop" || true
+  fi
+
+  info "Установка пакета и системных зависимостей Qt5..."
+  run_root apt-get update
+  run_root env DEBIAN_FRONTEND=noninteractive apt-get install -y "$deb_file"
+
+  ok "Кумир 2 успешно установлен!"
+  echo -e "Запуск из терминала: ${GREEN}kumir2-classic${NC} или через меню приложений («Кумир 2»)."
+}
+
+main() {
+  local mode="install"
+  while [ "$#" -gt 0 ]; do
+    case "$1" in
+      --build-from-source) mode="source" ;;
+      --uninstall)         mode="uninstall" ;;
+      -h|--help)           usage; exit 0 ;;
+      *) err "Неизвестный аргумент: $1"; usage; exit 1 ;;
+    esac
+    shift
+  done
+
+  case "$mode" in
+    uninstall) uninstall_kumir ;;
+    source)    build_from_source ;;
+    install)   install_from_release ;;
+  esac
+}
+
+main "$@"

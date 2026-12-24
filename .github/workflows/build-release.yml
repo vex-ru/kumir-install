@@ -1,0 +1,176 @@
+name: Build Kumir 2 & Publish Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      kumir_ref:
+        description: 'Ветка, тег или коммит в a-a-maly/kumir2'
+        required: false
+        default: 'master'
+      release_tag:
+        description: 'Тег релиза (оставьте пустым для автогенерации)'
+        required: false
+        default: ''
+  schedule:
+    # Проверка обновлений в a-a-maly/kumir2 каждое воскресенье в 03:00 UTC
+    - cron: '0 3 * * 0'
+
+permissions:
+  contents: write
+
+jobs:
+  prepare:
+    runs-on: ubuntu-24.04
+    outputs:
+      should_build: ${{ steps.meta.outputs.should_build }}
+      kumir_ref: ${{ steps.meta.outputs.kumir_ref }}
+      pkg_version: ${{ steps.meta.outputs.pkg_version }}
+      release_tag: ${{ steps.meta.outputs.release_tag }}
+    steps:
+      - name: Determine upstream commit and release version
+        id: meta
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          KUMIR_REF="${{ github.event.inputs.kumir_ref }}"
+          [ -z "$KUMIR_REF" ] && KUMIR_REF="master"
+
+          # Получаем последний коммит из a-a-maly/kumir2
+          UPSTREAM_SHA=$(git ls-remote https://github.com/a-a-maly/kumir2.git "$KUMIR_REF" | awk '{print $1}' | head -n1)
+          if [ -z "$UPSTREAM_SHA" ]; then
+            UPSTREAM_SHA="$KUMIR_REF"
+          fi
+          SHORT_SHA="${UPSTREAM_SHA:0:7}"
+          DATE_STR=$(date -u +%Y.%m.%d)
+
+          if [[ "${{ github.event_name }}" == "push" ]]; then
+            TAG="${GITHUB_REF_NAME}"
+            SHOULD_BUILD="true"
+          elif [[ "${{ github.event_name }}" == "workflow_dispatch" ]]; then
+            TAG="${{ github.event.inputs.release_tag }}"
+            [ -z "$TAG" ] && TAG="v2.1.0-${DATE_STR}-${SHORT_SHA}"
+            SHOULD_BUILD="true"
+          else
+            # Для schedule проверяем, не выходил ли уже релиз с этим коммитом
+            LATEST_TAG=$(gh release list --repo "${{ github.repository }}" --limit 1 --json tagName -q '.[0].tagName' || true)
+            if [[ "$LATEST_TAG" == *"$SHORT_SHA"* ]]; then
+              echo "Релиз для коммита $SHORT_SHA уже существует ($LATEST_TAG). Пропускаем."
+              SHOULD_BUILD="false"
+            else
+              SHOULD_BUILD="true"
+            fi
+            TAG="v2.1.0-${DATE_STR}-${SHORT_SHA}"
+          fi
+
+          # Версия для dpkg должна начинаться с цифры и не содержать 'v'
+          PKG_VERSION="${TAG#v}"
+          if ! [[ "$PKG_VERSION" =~ ^[0-9] ]]; then
+            PKG_VERSION="2.1.0+${PKG_VERSION}"
+          fi
+
+          echo "should_build=$SHOULD_BUILD" >> "$GITHUB_OUTPUT"
+          echo "kumir_ref=$KUMIR_REF" >> "$GITHUB_OUTPUT"
+          echo "pkg_version=$PKG_VERSION" >> "$GITHUB_OUTPUT"
+          echo "release_tag=$TAG" >> "$GITHUB_OUTPUT"
+
+  build:
+    needs: prepare
+    if: needs.prepare.outputs.should_build == 'true'
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: ubuntu-22.04
+            image: ubuntu:22.04
+            note: "Ubuntu 22.04 LTS / Zorin OS 17 / Linux Mint 21"
+          - target: ubuntu-24.04
+            image: ubuntu:24.04
+            note: "Ubuntu 24.04 LTS / Zorin OS 18 / Linux Mint 22"
+          - target: ubuntu-26.04
+            image: ubuntu:26.04
+            note: "Ubuntu 26.04 LTS"
+          - target: astra-1.8
+            image: debian:bookworm
+            note: "Astra Linux 1.8 / Debian 12 Bookworm"
+          - target: astra-1.7
+            image: debian:buster
+            note: "Astra Linux 1.7 / Debian 10 Buster"
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Build .deb in ${{ matrix.image }} (${{ matrix.target }})
+        run: |
+          mkdir -p dist
+          chmod +x scripts/build-deb.sh
+          docker run --rm \
+            -v "${{ github.workspace }}:/work" \
+            -w /work \
+            "${{ matrix.image }}" \
+            bash /work/scripts/build-deb.sh \
+              "${{ matrix.target }}" \
+              "${{ needs.prepare.outputs.kumir_ref }}" \
+              "${{ needs.prepare.outputs.pkg_version }}" \
+              "/work/dist"
+
+      - name: Upload artifact (${{ matrix.target }})
+        uses: actions/upload-artifact@v4
+        with:
+          name: deb-${{ matrix.target }}
+          path: dist/*.deb
+
+  release:
+    needs: [prepare, build]
+    if: needs.prepare.outputs.should_build == 'true'
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Download all .deb artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS.txt
+        run: |
+          cd artifacts
+          sha256sum *.deb > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Create or update GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG="${{ needs.prepare.outputs.release_tag }}"
+          KUMIR_REF="${{ needs.prepare.outputs.kumir_ref }}"
+          NOTES=$(cat <<EOF
+          Автоматическая сборка **Кумир 2 (Qt5)** из исходного кода [a-a-maly/kumir2](https://github.com/a-a-maly/kumir2) (ветка/тег: \`${KUMIR_REF}\`).
+
+          ### Быстрая установка одной командой
+          \`\`\`bash
+          curl -fsSL https://raw.githubusercontent.com/vex-ru/kumir-install/main/install.sh | bash
+          \`\`\`
+
+          ### Соответствие пакетов дистрибутивам
+          | Файл пакета | Поддерживаемые ОС |
+          |---|---|
+          | \`*ubuntu-22.04_amd64.deb\` | Ubuntu 22.04 LTS, **Zorin OS 17**, Linux Mint 21 |
+          | \`*ubuntu-24.04_amd64.deb\` | Ubuntu 24.04 LTS, **Zorin OS 18**, Linux Mint 22 |
+          | \`*ubuntu-26.04_amd64.deb\` | Ubuntu 26.04 LTS |
+          | \`*astra-1.8_amd64.deb\` | **Astra Linux 1.8**, Debian 12 Bookworm |
+          | \`*astra-1.7_amd64.deb\` | **Astra Linux 1.7**, Debian 10 Buster |
+          EOF
+          )
+
+          if gh release view "$TAG" --repo "${{ github.repository }}" >/dev/null 2>&1; then
+            gh release upload "$TAG" artifacts/*.deb artifacts/SHA256SUMS.txt --clobber --repo "${{ github.repository }}"
+          else
+            gh release create "$TAG" artifacts/*.deb artifacts/SHA256SUMS.txt \
+              --repo "${{ github.repository }}" \
+              --title "Kumir 2 (${TAG})" \
+              --notes "$NOTES"
+          fi
