@@ -104,7 +104,7 @@ sudo apt install -y build-essential cmake python3 git pkg-config \
     zlib1g-dev libbz2-dev libboost-dev \
     qtbase5-dev qtdeclarative5-dev qttools5-dev qttools5-dev-tools \
     libqt5x11extras5-dev qtscript5-dev qtmultimedia5-dev \
-    libqt5webkit5-dev libqt5svg5-dev libqt5xmlpatterns5-dev
+    libqt5svg5-dev libqt5xmlpatterns5-dev
 ```
 
 ### Процесс сборки

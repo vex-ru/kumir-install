@@ -39,7 +39,6 @@ apt-get install -y --no-install-recommends \
   libqt5x11extras5-dev \
   qtscript5-dev \
   qtmultimedia5-dev \
-  libqt5webkit5-dev \
   libqt5svg5-dev \
   libqt5xmlpatterns5-dev
 
