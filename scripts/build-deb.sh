@@ -7,6 +7,9 @@ KUMIR_REF="${2:-master}"
 PKG_VERSION="${3:-2.1.0}"
 OUT_DIR="${4:-/work/dist}"
 
+# Очищаем версию от недопустимых для dpkg символов на случай ручного ввода
+PKG_VERSION=$(printf '%s' "$PKG_VERSION" | sed 's/[^0-9A-Za-z.+:~-]/./g; s/\.\.*/./g; s/^\.//; s/\.$//')
+
 export DEBIAN_FRONTEND=noninteractive
 export QT_SELECT=qt5
 export PATH="/usr/lib/qt5/bin:/usr/lib/x86_64-linux-gnu/qt5/bin:$PATH"
@@ -69,32 +72,21 @@ import pathlib, re
 
 src_root = pathlib.Path("/tmp/kumir2-build/src")
 
-# 1. Безопасная обёртка для всех вызовов XkbGetIndicatorState (исключает SIGSEGV на Wayland / NULL Display)
+# 1. Защита всех вызовов XkbGetIndicatorState прямо в точке вызова (без проблем с порядком #include)
 patched_xkb = 0
-helper = """
-static inline int kumir_safe_XkbGetIndicatorState(Display *dpy, unsigned int deviceSpec, unsigned int *pStateRtrn) {
-    if (!dpy || !QGuiApplication::platformName().contains(QStringLiteral("xcb"))) {
-        if (pStateRtrn) *pStateRtrn = 0;
-        return 0;
-    }
-    return XkbGetIndicatorState(dpy, deviceSpec, pStateRtrn);
-}
-"""
+safe_call = (
+    '([](Display *kd, unsigned int ks, unsigned int *kp) -> int { '
+    'if (!kd || !QGuiApplication::platformName().contains(QStringLiteral("xcb"))) { '
+    'if (kp) *kp = 0; return 0; '
+    '} '
+    'return XkbGetIndicatorState(kd, ks, kp); })('
+)
 for cpp in src_root.rglob("*.cpp"):
     text = cpp.read_text(encoding="utf-8", errors="ignore")
     if "XkbGetIndicatorState(" not in text:
         continue
-    xkb_inc = re.search(r'^\s*#include\s+[<"]X11/XKBlib\.h[>"][^\n]*\n', text, re.MULTILINE)
-    if xkb_inc:
-        pos = xkb_inc.end()
-    else:
-        includes = list(re.finditer(r'^\s*#include\s+[^\n]+\n', text, re.MULTILINE))
-        if not includes:
-            continue
-        pos = includes[-1].end()
-    head = "#include <QGuiApplication>\n" + text[:pos]
-    tail = re.sub(r'\bXkbGetIndicatorState\s*\(', 'kumir_safe_XkbGetIndicatorState(', text[pos:])
-    cpp.write_text(head + helper + tail, encoding="utf-8")
+    new_text = "#include <QGuiApplication>\n" + re.sub(r'\bXkbGetIndicatorState\s*\(', safe_call, text)
+    cpp.write_text(new_text, encoding="utf-8")
     patched_xkb += 1
     print("Patched XkbGetIndicatorState in:", cpp)
 
@@ -129,7 +121,6 @@ PYEOF
 
 echo "=== Конфигурация CMake (Qt5) ==="
 cd "$BUILD_DIR"
-# CMAKE_POLICY_VERSION_MINIMUM=3.5 необходим для CMake 4.x (Ubuntu 26.04)
 cmake "$SRC_DIR" \
   -DCMAKE_BUILD_TYPE=Release \
   -DCMAKE_INSTALL_PREFIX=/usr \
@@ -142,7 +133,6 @@ make -j"$(nproc)"
 echo "=== Установка во временный каталог пакета ==="
 make DESTDIR="$PKG_DIR" install
 
-# Если библиотеки установились в /usr/lib64, добавляем конфиг ld.so.conf.d
 if [ -d "$PKG_DIR/usr/lib64" ]; then
   mkdir -p "$PKG_DIR/etc/ld.so.conf.d"
   {
@@ -151,7 +141,6 @@ if [ -d "$PKG_DIR/usr/lib64" ]; then
   } > "$PKG_DIR/etc/ld.so.conf.d/kumir2.conf"
 fi
 
-# Добавляем MIME-ассоциацию для файлов .kum и .kumir, если её ещё нет
 mkdir -p "$PKG_DIR/usr/share/mime/packages"
 if [ ! -f "$PKG_DIR/usr/share/mime/packages/kumir2.xml" ]; then
   cat > "$PKG_DIR/usr/share/mime/packages/kumir2.xml" <<'EOF'
@@ -167,7 +156,6 @@ if [ ! -f "$PKG_DIR/usr/share/mime/packages/kumir2.xml" ]; then
 EOF
 fi
 
-# Гарантируем наличие основного .desktop файла для меню приложений
 mkdir -p "$PKG_DIR/usr/share/applications"
 if ! find "$PKG_DIR/usr/share/applications" -name '*.desktop' | grep -q .; then
   cat > "$PKG_DIR/usr/share/applications/kumir2-classic.desktop" <<'EOF'
