@@ -38,7 +38,6 @@ jobs:
           KUMIR_REF="${{ github.event.inputs.kumir_ref }}"
           [ -z "$KUMIR_REF" ] && KUMIR_REF="master"
 
-          # Получаем последний коммит из a-a-maly/kumir2
           UPSTREAM_SHA=$(git ls-remote https://github.com/a-a-maly/kumir2.git "$KUMIR_REF" | awk '{print $1}' | head -n1)
           if [ -z "$UPSTREAM_SHA" ]; then
             UPSTREAM_SHA="$KUMIR_REF"
@@ -51,10 +50,9 @@ jobs:
             SHOULD_BUILD="true"
           elif [[ "${{ github.event_name }}" == "workflow_dispatch" ]]; then
             TAG="${{ github.event.inputs.release_tag }}"
-            [ -z "$TAG" ] && TAG="v2.1.0-${DATE_STR}-${SHORT_SHA}"
+            [ -z "$TAG" ] && TAG="v2.1.0-${DATE_STR}-${SHORT_SHA}.${{ github.run_number }}"
             SHOULD_BUILD="true"
           else
-            # Для schedule проверяем, не выходил ли уже релиз с этим коммитом
             LATEST_TAG=$(gh release list --repo "${{ github.repository }}" --limit 1 --json tagName -q '.[0].tagName' || true)
             if [[ "$LATEST_TAG" == *"$SHORT_SHA"* ]]; then
               echo "Релиз для коммита $SHORT_SHA уже существует ($LATEST_TAG). Пропускаем."
@@ -65,7 +63,6 @@ jobs:
             TAG="v2.1.0-${DATE_STR}-${SHORT_SHA}"
           fi
 
-          # Версия для dpkg должна начинаться с цифры и не содержать 'v'
           PKG_VERSION="${TAG#v}"
           if ! [[ "$PKG_VERSION" =~ ^[0-9] ]]; then
             PKG_VERSION="2.1.0+${PKG_VERSION}"

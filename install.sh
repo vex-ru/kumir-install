@@ -4,17 +4,24 @@ set -euo pipefail
 REPO_SLUG="vex-ru/kumir-install"
 UPSTREAM_REPO="https://github.com/a-a-maly/kumir2.git"
 
-# Цвета вывода
+_CLEANUP_DIR=""
+cleanup() {
+  if [ -n "${_CLEANUP_DIR:-}" ] && [ -d "$_CLEANUP_DIR" ]; then
+    rm -rf "$_CLEANUP_DIR"
+  fi
+}
+trap cleanup EXIT
+
 RED='\033[0;31m'
 GREEN='\033[0;32m'
 YELLOW='\033[1;33m'
 BLUE='\033[0;34m'
 NC='\033[0m'
 
-info()  { echo -e "${BLUE}[INFO]${NC} $*"; }
-ok()    { echo -e "${GREEN}[OK]${NC} $*"; }
-warn()  { echo -e "${YELLOW}[WARN]${NC} $*"; }
-err()   { echo -e "${RED}[ERR]${NC} $*" >&2; }
+info() { echo -e "${BLUE}[INFO]${NC} $*"; }
+ok()   { echo -e "${GREEN}[OK]${NC} $*"; }
+warn() { echo -e "${YELLOW}[WARN]${NC} $*"; }
+err()  { echo -e "${RED}[ERR]${NC} $*" >&2; }
 
 run_root() {
   if [ "${EUID:-$(id -u)}" -eq 0 ]; then
@@ -102,7 +109,6 @@ detect_target() {
       ;;
   esac
 
-  # Фоллбэк по кодовому имени Ubuntu (Linux Mint, Pop!_OS, elementary OS, Zorin и т.д.)
   case "${u_codename:-$codename}" in
     jammy)    echo "ubuntu-22.04" ;;
     noble)    echo "ubuntu-24.04" ;;
@@ -123,14 +129,60 @@ build_from_source() {
     libqt5x11extras5-dev qtscript5-dev qtmultimedia5-dev \
     libqt5svg5-dev libqt5xmlpatterns5-dev
 
-  local tmp_dir
-  tmp_dir=$(mktemp -d /tmp/kumir2-src.XXXXXX)
-  trap 'rm -rf "$tmp_dir"' EXIT
+  _CLEANUP_DIR=$(mktemp -d /tmp/kumir2-src.XXXXXX)
+  local tmp_dir="$_CLEANUP_DIR"
 
   git clone --depth 1 "$UPSTREAM_REPO" "$tmp_dir/kumir2"
   rm -rf "$tmp_dir/kumir2/src/3rdparty/boost-1.54.0"
 
+  python3 - "$tmp_dir/kumir2" <<'PYEOF'
+import pathlib, re, sys
+
+src_root = pathlib.Path(sys.argv[1])
+
+helper = """
+static inline int kumir_safe_XkbGetIndicatorState(Display *dpy, unsigned int deviceSpec, unsigned int *pStateRtrn) {
+    if (!dpy || !QGuiApplication::platformName().contains(QStringLiteral("xcb"))) {
+        if (pStateRtrn) *pStateRtrn = 0;
+        return 0;
+    }
+    return XkbGetIndicatorState(dpy, deviceSpec, pStateRtrn);
+}
+"""
+for cpp in src_root.rglob("*.cpp"):
+    text = cpp.read_text(encoding="utf-8", errors="ignore")
+    if "XkbGetIndicatorState(" not in text:
+        continue
+    xkb_inc = re.search(r'^\s*#include\s+[<"]X11/XKBlib\.h[>"][^\n]*\n', text, re.MULTILINE)
+    if xkb_inc:
+        pos = xkb_inc.end()
+    else:
+        includes = list(re.finditer(r'^\s*#include\s+[^\n]+\n', text, re.MULTILINE))
+        if not includes:
+            continue
+        pos = includes[-1].end()
+    head = "#include <QGuiApplication>\n" + text[:pos]
+    tail = re.sub(r'\bXkbGetIndicatorState\s*\(', 'kumir_safe_XkbGetIndicatorState(', text[pos:])
+    cpp.write_text(head + helper + tail, encoding="utf-8")
+
+xcb_guard = (
+    '\n    if (!getenv("KUMIR_ALLOW_WAYLAND") && getenv("DISPLAY")) {'
+    '\n        const char *qpa = getenv("QT_QPA_PLATFORM");'
+    '\n        if (!qpa || strstr(qpa, "wayland") != NULL) {'
+    '\n            setenv("QT_QPA_PLATFORM", "xcb", 1);'
+    '\n        }'
+    '\n    }'
+)
+for cpp in src_root.rglob("*.cpp"):
+    text = cpp.read_text(encoding="utf-8", errors="ignore")
+    if re.search(r'\bint\s+main\s*\(', text) and re.search(r'\b(Q(?:Gui|Core)?Application|Application)\b', text):
+        new_text = re.sub(r'(\bint\s+main\s*\([^)]*\)\s*\{)', r'\1' + xcb_guard, text, count=1)
+        if new_text != text:
+            cpp.write_text("#include <stdlib.h>\n#include <string.h>\n" + new_text, encoding="utf-8")
+PYEOF
+
   export QT_SELECT=qt5
+  export PATH="/usr/lib/qt5/bin:/usr/lib/x86_64-linux-gnu/qt5/bin:$PATH"
   mkdir -p "$tmp_dir/build"
   cd "$tmp_dir/build"
   cmake "$tmp_dir/kumir2" \
@@ -189,7 +241,7 @@ install_from_release() {
   sums_url=$(printf '%s\n' "$release_json" \
     | grep -oE '"browser_download_url": *"[^"]+"' \
     | cut -d'"' -f4 \
-    | grep -E "SHA256SUMS\.txt$" \
+    | grep -E 'SHA256SUMS\.txt$' \
     | head -n1 || true)
 
   if [ -z "$deb_url" ]; then
@@ -198,10 +250,9 @@ install_from_release() {
     return
   fi
 
-  local tmp_dir deb_file
-  tmp_dir=$(mktemp -d /tmp/kumir2-install.XXXXXX)
-  trap 'rm -rf "$tmp_dir"' EXIT
-  deb_file="$tmp_dir/$(basename "$deb_url")"
+  _CLEANUP_DIR=$(mktemp -d /tmp/kumir2-install.XXXXXX)
+  local tmp_dir="$_CLEANUP_DIR"
+  local deb_file="$tmp_dir/$(basename "$deb_url")"
 
   info "Скачивание $(basename "$deb_url")..."
   curl -fL --progress-bar "$deb_url" -o "$deb_file"
@@ -215,7 +266,6 @@ install_from_release() {
     )
   fi
 
-  # Миграция со старой Qt4-установки, если она присутствовала
   if [ -d /opt/Kumir2X-1462 ]; then
     warn "Обнаружена старая установка /opt/Kumir2X-1462 (Qt4). Очистка..."
     run_root rm -rf /opt/Kumir2X-1462

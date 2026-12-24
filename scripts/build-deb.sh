@@ -58,7 +58,7 @@ git clone --depth 1 --branch "$KUMIR_REF" https://github.com/a-a-maly/kumir2.git
   git -C "$SRC_DIR" checkout "$KUMIR_REF"
 }
 
-# Используем системный Boost из дистрибутива (устраняет проблемы старого Boost 1.54 на современных GCC 14/15)
+# Используем системный Boost из дистрибутива (устраняет проблемы старого Boost 1.54 на современных GCC 14/15/16)
 if [ -d "$SRC_DIR/src/3rdparty/boost-1.54.0" ]; then
   rm -rf "$SRC_DIR/src/3rdparty/boost-1.54.0"
 fi
@@ -69,35 +69,62 @@ import pathlib, re
 
 src_root = pathlib.Path("/tmp/kumir2-build/src")
 
-# 1. Защита Editor::Utils::isCapsLock() от NULL Display на Wayland
+# 1. Безопасная обёртка для всех вызовов XkbGetIndicatorState (исключает SIGSEGV на Wayland / NULL Display)
+patched_xkb = 0
+helper = """
+static inline int kumir_safe_XkbGetIndicatorState(Display *dpy, unsigned int deviceSpec, unsigned int *pStateRtrn) {
+    if (!dpy || !QGuiApplication::platformName().contains(QStringLiteral("xcb"))) {
+        if (pStateRtrn) *pStateRtrn = 0;
+        return 0;
+    }
+    return XkbGetIndicatorState(dpy, deviceSpec, pStateRtrn);
+}
+"""
 for cpp in src_root.rglob("*.cpp"):
     text = cpp.read_text(encoding="utf-8", errors="ignore")
-    if "isCapsLock" in text and "QX11Info" in text:
+    if "XkbGetIndicatorState(" not in text:
+        continue
+    xkb_inc = re.search(r'^\s*#include\s+[<"]X11/XKBlib\.h[>"][^\n]*\n', text, re.MULTILINE)
+    if xkb_inc:
+        pos = xkb_inc.end()
+    else:
+        includes = list(re.finditer(r'^\s*#include\s+[^\n]+\n', text, re.MULTILINE))
+        if not includes:
+            continue
+        pos = includes[-1].end()
+    head = "#include <QGuiApplication>\n" + text[:pos]
+    tail = re.sub(r'\bXkbGetIndicatorState\s*\(', 'kumir_safe_XkbGetIndicatorState(', text[pos:])
+    cpp.write_text(head + helper + tail, encoding="utf-8")
+    patched_xkb += 1
+    print("Patched XkbGetIndicatorState in:", cpp)
+
+# 2. При наличии XWayland (DISPLAY) переключаем Qt на xcb, даже если в сессии уже стоит QT_QPA_PLATFORM=wayland
+patched_main = 0
+xcb_guard = (
+    '\n    if (!getenv("KUMIR_ALLOW_WAYLAND") && getenv("DISPLAY")) {'
+    '\n        const char *qpa = getenv("QT_QPA_PLATFORM");'
+    '\n        if (!qpa || strstr(qpa, "wayland") != NULL) {'
+    '\n            setenv("QT_QPA_PLATFORM", "xcb", 1);'
+    '\n        }'
+    '\n    }'
+)
+for cpp in src_root.rglob("*.cpp"):
+    text = cpp.read_text(encoding="utf-8", errors="ignore")
+    if re.search(r'\bint\s+main\s*\(', text) and re.search(r'\b(Q(?:Gui|Core)?Application|Application)\b', text):
         new_text = re.sub(
-            r'(bool\s+(?:Utils::)?isCapsLock\s*\(\s*\)\s*\{)',
-            r'\1\n    if (!QX11Info::display()) return false;',
+            r'(\bint\s+main\s*\([^)]*\)\s*\{)',
+            r'\1' + xcb_guard,
             text,
             count=1
         )
         if new_text != text:
+            new_text = "#include <stdlib.h>\n#include <string.h>\n" + new_text
             cpp.write_text(new_text, encoding="utf-8")
-            print("Patched isCapsLock in", cpp)
+            patched_main += 1
+            print("Patched Wayland->xcb guard in:", cpp)
 
-# 2. Автовыбор xcb (XWayland) на Wayland, если QT_QPA_PLATFORM не задан явно
-for cpp in src_root.rglob("*.cpp"):
-    text = cpp.read_text(encoding="utf-8", errors="ignore")
-    if "int main(" in text and ("QApplication" in text or "Application " in text):
-        if "QT_QPA_PLATFORM" not in text:
-            new_text = re.sub(
-                r'(int\s+main\s*\([^)]*\)\s*\{)',
-                r'\1\n    if (!getenv("QT_QPA_PLATFORM") && getenv("DISPLAY")) { setenv("QT_QPA_PLATFORM", "xcb", 0); }',
-                text,
-                count=1
-            )
-            if new_text != text:
-                new_text = "#include <stdlib.h>\n" + new_text
-                cpp.write_text(new_text, encoding="utf-8")
-                print("Patched Wayland->xcb fallback in", cpp)
+assert patched_xkb > 0, "XkbGetIndicatorState call site not found!"
+assert patched_main > 0, "main() entry point not found!"
 PYEOF
 
 echo "=== Конфигурация CMake (Qt5) ==="
@@ -187,7 +214,6 @@ done < <(find "$PKG_DIR/usr" -type f -print0)
 
 cd "$SHLIB_CTX"
 DEPS_LINE=$(dpkg-shlibdeps --ignore-missing-info "${SHLIB_ARGS[@]}" -O "${ELF_FILES[@]}" | sed -n 's/^shlibs:Depends=//p')
-# Добавляем runtime-инструменты Qt5/desktop/SVG (на всякий случай, если плагины загружаются динамически)
 EXTRA_DEPS="shared-mime-info, desktop-file-utils"
 if [ -n "$DEPS_LINE" ]; then
   FULL_DEPENDS="${DEPS_LINE}, ${EXTRA_DEPS}"
@@ -235,20 +261,6 @@ fi
 exit 0
 EOF
 
-cat > "$PKG_DIR/DEBIAN/postrm" <<'EOF'
-#!/bin/sh
-set -e
-ldconfig || true
-if command -v update-desktop-database >/dev/null 2>&1; then
-  update-desktop-database -q /usr/share/applications || true
-fi
-if command -v update-mime-database >/dev/null 2>&1; then
-  update-mime-database /usr/share/mime >/dev/null 2>&1 || true
-fi
-exit 0
-fi
-EOF
-# Фикс лишнего fi выше — используем корректный postrm:
 cat > "$PKG_DIR/DEBIAN/postrm" <<'EOF'
 #!/bin/sh
 set -e
